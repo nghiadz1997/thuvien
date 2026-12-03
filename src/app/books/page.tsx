@@ -6,6 +6,7 @@ import { useSearchParams } from "next/navigation";
 import {
   BookOpen,
   CheckCircle,
+  CheckSquare,
   Download,
   Edit,
   Eye,
@@ -35,7 +36,7 @@ import { useBooks, useCategories, useSettings } from "@/hooks/useRealtime";
 import { useTable } from "@/hooks/useTable";
 import { useAuth } from "@/hooks/useAuth";
 import { deleteBook, updateBook, type BookUpdateInput } from "@/services/book.service";
-import { printIsolatedBarcodeLabels, downloadLabelImage, downloadStandaloneQRCode } from "@/utils/printLabel";
+import { printIsolatedBarcodeLabels, printBatchLabels, downloadLabelImage, downloadStandaloneQRCode } from "@/utils/printLabel";
 import { exportExcel, todayStamp } from "@/utils/excel";
 import { formatDate, formatNumber, fromInputDate, toInputDate } from "@/utils/format";
 import { matchesSearch } from "@/utils/text";
@@ -98,6 +99,72 @@ function BooksContent() {
       initialSort: { key: "createdAt", dir: "desc" },
     },
   );
+
+  // Chọn nhiều sách để in tem hàng loạt
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [batchPrintOpen, setBatchPrintOpen] = useState(false);
+  const [batchPrintType, setBatchPrintType] = useState<"barcode" | "qrcode" | "combo">("qrcode");
+  const [batchCopiesMode, setBatchCopiesMode] = useState<"one" | "total" | "custom">("one");
+  const [batchCopiesMap, setBatchCopiesMap] = useState<Record<string, number>>({});
+
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const selectedBooks = useMemo(
+    () => books.filter((b) => selectedIdSet.has(b.id)),
+    [books, selectedIdSet],
+  );
+  const allPageSelected = pageRows.length > 0 && pageRows.every((b) => selectedIdSet.has(b.id));
+
+  const toggleSelectOne = (id: string) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const toggleSelectPage = () => {
+    if (allPageSelected) {
+      const pageSet = new Set(pageRows.map((b) => b.id));
+      setSelectedIds((prev) => prev.filter((id) => !pageSet.has(id)));
+    } else {
+      const merged = new Set(selectedIds);
+      pageRows.forEach((b) => merged.add(b.id));
+      setSelectedIds(Array.from(merged));
+    }
+  };
+
+  const openBatchPrintModal = () => {
+    const initialMap: Record<string, number> = {};
+    selectedBooks.forEach((b) => {
+      initialMap[b.id] = batchCopiesMode === "total" ? Math.max(1, b.quantityTotal || 1) : 1;
+    });
+    setBatchCopiesMap(initialMap);
+    setBatchPrintOpen(true);
+  };
+
+  const applyBatchCopiesMode = (mode: "one" | "total") => {
+    setBatchCopiesMode(mode);
+    const nextMap: Record<string, number> = {};
+    selectedBooks.forEach((b) => {
+      nextMap[b.id] = mode === "total" ? Math.max(1, b.quantityTotal || 1) : 1;
+    });
+    setBatchCopiesMap(nextMap);
+  };
+
+  const totalBatchLabels = useMemo(
+    () => selectedBooks.reduce((sum, b) => sum + Math.max(0, batchCopiesMap[b.id] ?? 1), 0),
+    [selectedBooks, batchCopiesMap],
+  );
+
+  const handleBatchPrint = async () => {
+    if (selectedBooks.length === 0 || totalBatchLabels <= 0) return;
+    await printBatchLabels(
+      selectedBooks.map((b) => ({
+        schoolName: settings.schoolName || "TRƯỜNG CAO ĐẲNG BÁCH KHOA NAM SÀI GÒN",
+        title: b.title,
+        bookCode: b.bookCode,
+        barcode: b.barcode,
+        copies: Math.max(0, batchCopiesMap[b.id] ?? 1),
+      })),
+      batchPrintType,
+    );
+  };
 
   // Edit State
   const [editingBook, setEditingBook] = useState<Book | null>(null);
@@ -273,6 +340,26 @@ function BooksContent() {
         description={`Tổng cộng ${formatNumber(books.length)} đầu sách (${formatNumber(books.reduce((s, b) => s + (b.quantityTotal || 0), 0))} cuốn)`}
         actions={
           <div className="flex flex-wrap items-center gap-2">
+            {selectedIds.length > 0 && (
+              <>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  icon={<CheckSquare className="h-4 w-4 text-slate-600" />}
+                  onClick={() => setSelectedIds([])}
+                >
+                  Bỏ chọn ({selectedIds.length})
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon={<Printer className="h-4 w-4" />}
+                  onClick={openBatchPrintModal}
+                >
+                  In tem QR ({selectedIds.length})
+                </Button>
+              </>
+            )}
             <Button
               variant="outline"
               size="sm"
@@ -358,6 +445,15 @@ function BooksContent() {
             <Table>
               <THead>
                 <tr>
+                  <Th className="w-10 text-center">
+                    <input
+                      type="checkbox"
+                      checked={allPageSelected}
+                      onChange={toggleSelectPage}
+                      aria-label="Chọn tất cả trang này"
+                      className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                    />
+                  </Th>
                   <Th sortKey="bookCode" sort={sort} onSort={toggleSort}>
                     Mã sách
                   </Th>
@@ -387,8 +483,21 @@ function BooksContent() {
               <TBody>
                 {pageRows.map((b) => {
                   const catName = categoryMap.get(b.categoryId) || "—";
+                  const isSelected = selectedIdSet.has(b.id);
                   return (
-                    <tr key={b.id} className="hover:bg-slate-50 transition-colors">
+                    <tr
+                      key={b.id}
+                      className={`hover:bg-slate-50 transition-colors ${isSelected ? "bg-blue-50/40" : ""}`}
+                    >
+                      <Td className="w-10 text-center">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleSelectOne(b.id)}
+                          aria-label={`Chọn ${b.title}`}
+                          className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                        />
+                      </Td>
                       <Td>
                         <div className="font-mono text-xs font-semibold text-blue-600">
                           <Link href={`/books/${b.id}`} className="hover:underline">
@@ -738,6 +847,102 @@ function BooksContent() {
             </div>
           </div>
         )}
+      </Modal>
+
+      {/* Modal In Tem Hàng Loạt (Nhiều đầu sách & nhiều tem) */}
+      <Modal
+        open={batchPrintOpen}
+        onClose={() => setBatchPrintOpen(false)}
+        title={`In tem hàng loạt (${selectedBooks.length} đầu sách • ${totalBatchLabels} tem)`}
+        size="lg"
+        footer={
+          <div className="flex w-full items-center justify-between gap-2">
+            <span className="text-xs text-slate-500">
+              Tổng cộng: <strong>{totalBatchLabels}</strong> tem sẽ được in
+            </span>
+            <div className="flex items-center gap-2">
+              <Button variant="outline" size="sm" onClick={() => setBatchPrintOpen(false)}>
+                Đóng
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                icon={<Printer className="h-4 w-4" />}
+                onClick={handleBatchPrint}
+                disabled={totalBatchLabels <= 0}
+              >
+                In ngay ({totalBatchLabels} tem)
+              </Button>
+            </div>
+          </div>
+        }
+      >
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label="Loại tem in">
+              <Select
+                value={batchPrintType}
+                onChange={(e) => setBatchPrintType(e.target.value as "barcode" | "qrcode" | "combo")}
+              >
+                <option value="qrcode">Mã QR (Quét nhanh bằng điện thoại)</option>
+                <option value="barcode">Barcode (Mã vạch Code 128)</option>
+                <option value="combo">Combo (QR + Barcode)</option>
+              </Select>
+            </Field>
+            <Field label="Thiết lập nhanh số lượng tem">
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={batchCopiesMode === "one" ? "primary" : "outline"}
+                  onClick={() => applyBatchCopiesMode("one")}
+                  className="flex-1"
+                >
+                  1 tem / sách
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={batchCopiesMode === "total" ? "primary" : "outline"}
+                  onClick={() => applyBatchCopiesMode("total")}
+                  className="flex-1"
+                >
+                  Theo tổng số cuốn
+                </Button>
+              </div>
+            </Field>
+          </div>
+
+          <div className="max-h-72 overflow-y-auto rounded-lg border border-slate-200 divide-y divide-slate-100">
+            {selectedBooks.map((b, idx) => (
+              <div key={b.id} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
+                <div className="min-w-0 flex-1">
+                  <p className="font-semibold text-slate-900 truncate">
+                    {idx + 1}. {b.title}
+                  </p>
+                  <p className="text-[11px] font-mono text-slate-500">
+                    {b.bookCode} {b.barcode ? `• ${b.barcode}` : ""} • Tổng kho: {b.quantityTotal} cuốn
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <span className="text-slate-500">Số tem:</span>
+                  <Input
+                    type="number"
+                    min={0}
+                    max={200}
+                    value={batchCopiesMap[b.id] ?? 1}
+                    onChange={(e) => {
+                      const val = Math.max(0, Math.min(200, parseInt(e.target.value, 10) || 0));
+                      setBatchCopiesMode("custom");
+                      setBatchCopiesMap((prev) => ({ ...prev, [b.id]: val }));
+                    }}
+                    className="w-16 h-8 text-center"
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
       </Modal>
     </AppShell>
   );

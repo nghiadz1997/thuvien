@@ -14,27 +14,22 @@ export interface PrintLabelData {
   type?: LabelType;
 }
 
-/**
- * In riêng tem (Barcode / QR Code / Combo) qua iframe cách ly 100% — KHÔNG in giao diện web xung quanh
- */
-export async function printIsolatedBarcodeLabels({
-  schoolName = "TRƯỜNG CAO ĐẲNG BÁCH KHOA NAM SÀI GÒN",
-  title,
-  bookCode,
-  barcode,
-  copies = 1,
-  type = "barcode",
-}: PrintLabelData) {
-  const displayCode = bookCode || barcode;
+export interface BatchPrintItem {
+  schoolName?: string;
+  title: string;
+  bookCode: string;
+  barcode: string;
+  copies: number;
+}
 
+async function generateLabelImages(codeValue: string, type: LabelType) {
   let barcodeDataUrl = "";
   let qrDataUrl = "";
 
-  // Sinh ảnh Barcode 1D nếu cần
   if (type === "barcode" || type === "combo") {
     try {
       const barcodeCanvas = document.createElement("canvas");
-      JsBarcode(barcodeCanvas, barcode || displayCode, {
+      JsBarcode(barcodeCanvas, codeValue, {
         format: "CODE128",
         height: type === "combo" ? 42 : 48,
         width: type === "combo" ? 1.5 : 1.8,
@@ -48,10 +43,9 @@ export async function printIsolatedBarcodeLabels({
     }
   }
 
-  // Sinh ảnh QR Code 2D nếu cần
   if (type === "qrcode" || type === "combo") {
     try {
-      qrDataUrl = await QRCode.toDataURL(barcode || displayCode, {
+      qrDataUrl = await QRCode.toDataURL(codeValue, {
         width: type === "combo" ? 120 : 160,
         margin: 1,
         errorCorrectionLevel: "M",
@@ -61,7 +55,46 @@ export async function printIsolatedBarcodeLabels({
     }
   }
 
-  // Tạo iframe ẩn để in
+  return { barcodeDataUrl, qrDataUrl };
+}
+
+/**
+ * In hàng loạt nhiều đầu sách (mỗi đầu sách có thể có số lượng tem riêng) qua iframe cách ly 100%
+ */
+export async function printBatchLabels(items: BatchPrintItem[], type: LabelType = "qrcode") {
+  const validItems = items.filter((item) => item.copies > 0);
+  if (validItems.length === 0) return;
+
+  const renderedBlocks = await Promise.all(
+    validItems.map(async (item) => {
+      const schoolName = item.schoolName || "TRƯỜNG CAO ĐẲNG BÁCH KHOA NAM SÀI GÒN";
+      const displayCode = item.bookCode || item.barcode;
+      const codeValue = item.barcode || displayCode;
+      const { barcodeDataUrl, qrDataUrl } = await generateLabelImages(codeValue, type);
+
+      const bodyHtml =
+        type === "qrcode"
+          ? `<div class="code-container qr-center"><img class="qr-img" src="${qrDataUrl}" alt="${displayCode}" /></div>`
+          : type === "combo"
+            ? `<div class="code-container combo-box"><img class="qr-img-combo" src="${qrDataUrl}" alt="${displayCode}" /><img class="barcode-img-combo" src="${barcodeDataUrl}" alt="${displayCode}" /></div>`
+            : `<div class="code-container barcode-center"><img class="barcode-img" src="${barcodeDataUrl}" alt="${displayCode}" /></div>`;
+
+      return Array.from({ length: item.copies })
+        .map(
+          () => `
+        <div class="label-card">
+          <div class="school-name">${schoolName}</div>
+          <div class="book-title">${item.title}</div>
+          <div class="book-code">Mã: ${displayCode}</div>
+          ${bodyHtml}
+          <div class="barcode-text">${codeValue}</div>
+        </div>
+      `,
+        )
+        .join("");
+    }),
+  );
+
   const iframe = document.createElement("iframe");
   iframe.style.position = "fixed";
   iframe.style.right = "0";
@@ -74,50 +107,18 @@ export async function printIsolatedBarcodeLabels({
   const doc = iframe.contentWindow?.document;
   if (!doc) return;
 
-  // Render HTML của phần thân tem theo loại
-  const renderBody = () => {
-    if (type === "qrcode") {
-      return `
-        <div class="code-container qr-center">
-          <img class="qr-img" src="${qrDataUrl}" alt="${displayCode}" />
-        </div>
-      `;
-    }
-    if (type === "combo") {
-      return `
-        <div class="code-container combo-box">
-          <img class="qr-img-combo" src="${qrDataUrl}" alt="${displayCode}" />
-          <img class="barcode-img-combo" src="${barcodeDataUrl}" alt="${displayCode}" />
-        </div>
-      `;
-    }
-    return `
-      <div class="code-container barcode-center">
-        <img class="barcode-img" src="${barcodeDataUrl}" alt="${displayCode}" />
-      </div>
-    `;
-  };
-
-  const labelsHtml = Array.from({ length: copies })
-    .map(
-      () => `
-      <div class="label-card">
-        <div class="school-name">${schoolName}</div>
-        <div class="book-title">${title}</div>
-        <div class="book-code">Mã: ${displayCode}</div>
-        ${renderBody()}
-        <div class="barcode-text">${barcode || displayCode}</div>
-      </div>
-    `,
-    )
-    .join("");
+  const labelsHtml = renderedBlocks.join("");
+  const docTitle =
+    validItems.length === 1
+      ? `In Tem - ${validItems[0].bookCode || validItems[0].barcode}`
+      : `In Tem Hàng Loạt (${validItems.length} đầu sách)`;
 
   doc.open();
   doc.write(`
     <!DOCTYPE html>
     <html>
       <head>
-        <title>In Tem - ${displayCode}</title>
+        <title>${docTitle}</title>
         <meta charset="utf-8" />
         <style>
           @page {
@@ -244,6 +245,20 @@ export async function printIsolatedBarcodeLabels({
       document.body.removeChild(iframe);
     }, 1500);
   }, 350);
+}
+
+/**
+ * In riêng tem (Barcode / QR Code / Combo) cho 1 đầu sách qua iframe cách ly 100%
+ */
+export async function printIsolatedBarcodeLabels({
+  schoolName = "TRƯỜNG CAO ĐẲNG BÁCH KHOA NAM SÀI GÒN",
+  title,
+  bookCode,
+  barcode,
+  copies = 1,
+  type = "barcode",
+}: PrintLabelData) {
+  await printBatchLabels([{ schoolName, title, bookCode, barcode, copies }], type);
 }
 
 /**
